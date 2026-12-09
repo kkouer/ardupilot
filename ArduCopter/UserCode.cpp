@@ -1,5 +1,6 @@
 #include "Copter.h"
 
+#ifdef USERHOOK_INIT
 // setup UART at 57600 kkouer add
 static void setup_uart(AP_HAL::UARTDriver *uart, const char *name)
 {
@@ -12,7 +13,6 @@ static void setup_uart(AP_HAL::UARTDriver *uart, const char *name)
     uart->begin(115200);
 }
 
-#ifdef USERHOOK_INIT
 void Copter::userhook_init()
 {
     //防止参数错误导致初始化失败
