@@ -40,6 +40,10 @@
  *    同步位 S=1 仍用于每周转对齐角度；亦可据此估算当前 RPM。
  * 9) 结束：发送 STOP（0x25）；S 系列将 MOTOR_SPEED_CTRL 的 RPM 置 0 可进入空闲。
  *
+ * 以太网 S3M1-R2E 不走本类的 UART：PRXn_TYPE=19（AP_Proximity_RPLidarS3UDP）
+ * 复用下面的 Dense Express 解析，只把读写换成 UDP。雷达 IP 由 PRXn_IPn 配置，
+ * 固件里不写死地址（该机雷达 IP 待确认）。串口 PRXn_TYPE=5 行为不变。
+ *
  * Author: Steven Josefs, IAV GmbH
  * Based on the LightWare SF40C ArduPilot device driver from Randy Mackay
  *
@@ -80,6 +84,54 @@ public:
     // 传感器最大/最小有效距离（米）
     float distance_max_m() const override;
     float distance_min_m() const override;
+
+protected:
+    // 字节通道。串口实现就是当前 UART；S3E UDP 覆盖这些函数，不占用 Lidar360 串口。
+    // 串口路径上这些函数与直接调用 _uart 等价。
+    virtual bool transport_ready() const
+    {
+        return _uart != nullptr;
+    }
+    virtual uint32_t transport_available() const
+    {
+        return _uart->available();
+    }
+    virtual uint32_t transport_read(uint8_t *buf, uint32_t maxlen)
+    {
+        return uint32_t(_uart->read(buf, uint16_t(maxlen)));
+    }
+    virtual void transport_write(const uint8_t *buf, uint32_t len)
+    {
+        _uart->write(buf, len);
+    }
+    virtual void transport_discard_rx();
+    // 解析死循环时串口会丢掉 UART，之后 update() 直接返回。
+    virtual void transport_halt()
+    {
+        _uart = nullptr;
+    }
+    // UDP 连上后调用，让同一轮 update 发出 GET_DEVICE_INFO。串口不会调用。
+    void note_transport_connected();
+    // 以太网 S3E 没有串口启动横幅；为 true 时在收不到 DEVICE_INFO 的情况下仍走现有 S 系列 Dense 流程。
+    virtual bool prefer_s3_express() const
+    {
+        return false;
+    }
+    // 校验失败时滑 1 字节重新对齐。串口仍按整帧 84 字节丢弃。
+    virtual bool slide_dense_on_checksum_fail() const
+    {
+        return false;
+    }
+    // 校验通过的 Dense 胶囊即使距离全 0 也刷新链路计时。串口仍只在非零距离时刷新。
+    virtual bool count_valid_dense_capsule_as_activity() const
+    {
+        return false;
+    }
+    // 串口每个有效点都推进避障库。UDP 一帧只推进一次，避免 ~32k 点/秒堵住主循环。
+    virtual bool database_push_every_dense_sample() const
+    {
+        return true;
+    }
 
 private:
 
@@ -123,7 +175,7 @@ private:
     void parse_response_lidar_conf_typical();
     void parse_response_dense_capsule();
 
-    void apply_proximity_sample(float angle_deg, float distance_m);
+    void apply_proximity_sample(float angle_deg, float distance_m, bool push_to_database = true);
 
     // Mission Planner 消息窗口：S 系列链路就绪后的中文调试摘要
     void send_mp_debug_summary(bool express_dense_boost_mode);
@@ -162,6 +214,8 @@ private:
     int _dense_last_sync_bit {};                ///< Dense 解包同步位状态（Slamtec SDK 等价逻辑）
     uint8_t _dense_consecutive_checksum_fails {}; ///< Dense 胶囊校验连续失败计数（达阈值退回 SCAN）
     uint32_t _dense_auto_retry_at_ms {};         ///< 非 0：该时刻（ms）到达后从 SCAN 重试 Dense（仅校验失败退回时设置）
+    bool _dense_slide_one {};                    ///< UDP：本次校验失败只消费 1 字节。串口保持 false
+    bool _forced_s3_express {};                  ///< UDP：DEVICE_INFO 未到时已强制走 S 系列 Dense。串口保持 false
 
     bool _mp_debug_summary_sent {};             ///< 已向 GCS 发送本周期连接摘要（避免重复）
     uint8_t _stashed_health_status {255};       ///< 扫前 GET_HEALTH：status（255=未缓存）

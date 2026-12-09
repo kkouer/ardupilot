@@ -138,7 +138,7 @@ static bool rplidar_dense_capsule_checksum_ok(const uint8_t *buf)
     return calc == recv_checksum;
 }
 
-void AP_Proximity_RPLidarA2::drain_uart_rx()
+void AP_Proximity_RPLidarA2::transport_discard_rx()
 {
     if (_uart == nullptr) {
         return;
@@ -148,6 +148,21 @@ void AP_Proximity_RPLidarA2::drain_uart_rx()
         const uint32_t navail = _uart->available();
         (void)_uart->read(b, MIN(sizeof(b), navail));
     }
+}
+
+void AP_Proximity_RPLidarA2::drain_uart_rx()
+{
+    transport_discard_rx();
+}
+
+void AP_Proximity_RPLidarA2::note_transport_connected()
+{
+    // 以太网没有串口启动横幅。把复位时间回拨，使紧接着的 update() 发出 GET_DEVICE_INFO。
+    // 串口驱动不会调用这里。
+    reset();
+    model = Model::UNKNOWN;
+    _forced_s3_express = false;
+    _last_reset_ms = AP_HAL::millis() - 3001U;
 }
 
 void AP_Proximity_RPLidarA2::maybe_retry_dense_after_fallback_scan()
@@ -186,7 +201,7 @@ void AP_Proximity_RPLidarA2::maybe_retry_dense_after_fallback_scan()
 
 void AP_Proximity_RPLidarA2::update(void)
 {
-    if (_uart == nullptr) {
+    if (!transport_ready()) {
         return;
     }
 
@@ -202,6 +217,21 @@ void AP_Proximity_RPLidarA2::update(void)
         send_request_for_device_info();
         _state = State::AWAITING_RESPONSE;
         _byte_count = 0;
+    }
+
+    // S3E UDP 可能没有串口启动横幅。GET_DEVICE_INFO 一直不到时，改走现有 S 系列
+    // HEALTH → SAMPLERATE → EXPRESS Dense。prefer_s3_express() 在串口上为 false。
+    if (prefer_s3_express() && model == Model::UNKNOWN && !_forced_s3_express &&
+        (now_ms - _last_reset_ms > 4000U) &&
+        (_state == State::RESET || _state == State::AWAITING_RESPONSE)) {
+        _forced_s3_express = true;
+        model = Model::S3;
+        _byte_count = 0;
+        _pre_scan_health_pending = true;
+        send_request_for_health();
+        _state = State::AWAITING_RESPONSE;
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PRX%u: S3E no DEVINFO, forcing Dense",
+                      unsigned(state.instance) + 1U);
     }
 
     maybe_retry_dense_after_fallback_scan();
@@ -260,7 +290,7 @@ float AP_Proximity_RPLidarA2::distance_min_m() const
 void AP_Proximity_RPLidarA2::reset_rplidar()
 {
     static const uint8_t tx_buffer[2] {RPLIDAR_PREAMBLE, RPLIDAR_CMD_RESET};
-    _uart->write(tx_buffer, 2);
+    transport_write(tx_buffer, 2);
     Debug(1, "LIDAR reset");
     // TODO：手册要求复位后等待约 8 ms（原文档笔误写为 8 m）
     _last_reset_ms =  AP_HAL::millis();
@@ -271,7 +301,7 @@ void AP_Proximity_RPLidarA2::reset_rplidar()
 void AP_Proximity_RPLidarA2::send_scan_mode_request()
 {
     static const uint8_t tx_buffer[2] {RPLIDAR_PREAMBLE, RPLIDAR_CMD_SCAN};
-    _uart->write(tx_buffer, 2);
+    transport_write(tx_buffer, 2);
     Debug(1, "Sent scan mode request");
 }
 
@@ -279,7 +309,7 @@ void AP_Proximity_RPLidarA2::send_scan_mode_request()
 void AP_Proximity_RPLidarA2::send_stop()
 {
     static const uint8_t tx_buffer[2] {RPLIDAR_PREAMBLE, RPLIDAR_CMD_STOP};
-    _uart->write(tx_buffer, 2);
+    transport_write(tx_buffer, 2);
     Debug(1, "Sent STOP");
 }
 
@@ -287,7 +317,7 @@ void AP_Proximity_RPLidarA2::send_stop()
 void AP_Proximity_RPLidarA2::send_request_for_health()
 {
     static const uint8_t tx_buffer[2] {RPLIDAR_PREAMBLE, RPLIDAR_CMD_GET_DEVICE_HEALTH};
-    _uart->write(tx_buffer, 2);
+    transport_write(tx_buffer, 2);
     Debug(1, "Sent health request");
 }
 
@@ -295,14 +325,14 @@ void AP_Proximity_RPLidarA2::send_request_for_health()
 void AP_Proximity_RPLidarA2::send_request_for_device_info()
 {
     static const uint8_t tx_buffer[2] {RPLIDAR_PREAMBLE, RPLIDAR_CMD_GET_DEVICE_INFO};
-    _uart->write(tx_buffer, 2);
+    transport_write(tx_buffer, 2);
     Debug(1, "Sent device information request");
 }
 
 void AP_Proximity_RPLidarA2::send_request_for_samplerate()
 {
     static const uint8_t tx_buffer[2] {RPLIDAR_PREAMBLE, RPLIDAR_CMD_GET_SAMPLERATE};
-    _uart->write(tx_buffer, 2);
+    transport_write(tx_buffer, 2);
     Debug(1, "Sent GET_SAMPLERATE request");
 }
 
@@ -320,7 +350,7 @@ void AP_Proximity_RPLidarA2::send_motor_speed_ctrl(uint16_t rpm_rplidar)
         pl[1],
         rplidar_serial_checksum(RPLIDAR_CMD_MOTOR_SPEED_CTRL, 2, pl),
     };
-    _uart->write(pkt, sizeof(pkt));
+    transport_write(pkt, sizeof(pkt));
     Debug(1, "Sent MOTOR_SPEED_CTRL rpm=%u", (unsigned)rpm_rplidar);
 }
 
@@ -340,7 +370,7 @@ void AP_Proximity_RPLidarA2::send_get_lidar_conf_typical_scan_mode()
         pl[0], pl[1], pl[2], pl[3],
         rplidar_serial_checksum(RPLIDAR_CMD_GET_LIDAR_CONF, 4, pl),
     };
-    _uart->write(pkt, sizeof(pkt));
+    transport_write(pkt, sizeof(pkt));
     Debug(1, "Sent GET_LIDAR_CONF TYPICAL");
 }
 
@@ -363,7 +393,7 @@ void AP_Proximity_RPLidarA2::send_express_scan_dense_high_speed()
         pl[0], pl[1], pl[2], pl[3], pl[4],
         rplidar_serial_checksum(RPLIDAR_CMD_EXPRESS_SCAN, 5, pl),
     };
-    _uart->write(pkt, sizeof(pkt));
+    transport_write(pkt, sizeof(pkt));
     _awaiting_express_descriptor = true;
     Debug(1, "Sent EXPRESS_SCAN mode=%u BOOST", (unsigned)wm);
 }
@@ -415,6 +445,12 @@ void AP_Proximity_RPLidarA2::reset()
     _dense_last_sync_bit = 0;
     _dense_consecutive_checksum_fails = 0;
     _dense_auto_retry_at_ms = 0;
+    _dense_slide_one = false;
+    // 仅以太网后端在复位后重新识别型号。串口 prefer_s3_express() 为 false，model 保持不变。
+    if (prefer_s3_express()) {
+        model = Model::UNKNOWN;
+        _forced_s3_express = false;
+    }
     _t_express_sample_us = 250;
     _mp_debug_summary_sent = false;
     _stashed_health_status = 255;
@@ -447,7 +483,7 @@ bool AP_Proximity_RPLidarA2::make_first_byte_in_payload(uint8_t desired_byte)
 void AP_Proximity_RPLidarA2::get_readings()
 {
     Debug(2, "             CURRENT STATE: %u ", (unsigned)_state);
-    const uint32_t nbytes = _uart->available();
+    const uint32_t nbytes = transport_available();
     if (nbytes == 0) {
         return;
     }
@@ -457,7 +493,7 @@ void AP_Proximity_RPLidarA2::get_readings()
         reset();
         return;
     }
-    const uint32_t bytes_read = _uart->read(&_payload[_byte_count], bytes_to_read);
+    const uint32_t bytes_read = transport_read(&_payload[_byte_count], bytes_to_read);
     if (bytes_read == 0) {
         // available() 说有数据但 read 为 0，异常
         INTERNAL_ERROR(AP_InternalError::error_t::flow_of_control);
@@ -471,7 +507,7 @@ void AP_Proximity_RPLidarA2::get_readings()
         if (_byte_count >= previous_loop_byte_count) {
             // 严重错误：本轮未消耗任何字节，防止死循环
             INTERNAL_ERROR(AP_InternalError::error_t::flow_of_control);
-            _uart = nullptr;
+            transport_halt();
             return;
         }
         previous_loop_byte_count = _byte_count;
@@ -616,7 +652,13 @@ void AP_Proximity_RPLidarA2::get_readings()
                 return;
             }
             parse_response_dense_capsule();
-            consume_bytes(sizeof(RPLidarDenseCapsule));
+            if (_dense_slide_one) {
+                // UDP 校验失败只滑 1 字节。串口 _dense_slide_one 保持 false，仍丢掉整帧 84 字节。
+                _dense_slide_one = false;
+                consume_bytes(1);
+            } else {
+                consume_bytes(sizeof(RPLidarDenseCapsule));
+            }
             break;
         }
     }
@@ -653,6 +695,14 @@ void AP_Proximity_RPLidarA2::parse_response_device_info()
         break;
     default:
         Debug(1, "Unknown device (%u)", _payload.device_info.model);
+        break;
+    }
+    if (prefer_s3_express() && model != Model::S1 && model != Model::S3) {
+        // S3M1-R2E 只走 Dense。型号字节意外时仍按 S3 走现有高速流程。串口不进入这里。
+        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "PRX%u: S3E model 0x%02x, using Dense",
+                      unsigned(state.instance) + 1U, unsigned(_payload.device_info.model));
+        model = Model::S3;
+        device_type = "S3";
     }
     _stashed_fw_minor = _payload.device_info.firmware_minor;
     _stashed_fw_major = _payload.device_info.firmware_major;
@@ -700,7 +750,7 @@ void AP_Proximity_RPLidarA2::parse_response_data()
     }
 }
 
-void AP_Proximity_RPLidarA2::apply_proximity_sample(float angle_deg, float distance_m)
+void AP_Proximity_RPLidarA2::apply_proximity_sample(float angle_deg, float distance_m, bool push_to_database)
 {
     _last_distance_received_ms = AP_HAL::millis();
 
@@ -722,7 +772,9 @@ void AP_Proximity_RPLidarA2::apply_proximity_sample(float angle_deg, float dista
             _last_distance_valid = true;
             _last_angle_deg = angle_deg;
         }
-        database_push(_last_angle_deg, _last_distance_m);
+        if (push_to_database) {
+            database_push(_last_angle_deg, _last_distance_m);
+        }
     }
 }
 
@@ -795,10 +847,10 @@ void AP_Proximity_RPLidarA2::parse_response_lidar_conf_typical()
 
 void AP_Proximity_RPLidarA2::send_mp_debug_summary(bool express_dense_boost_mode)
 {
-    if (_uart == nullptr) {
+    if (_uart == nullptr && !prefer_s3_express()) {
         return;
     }
-    const uint32_t baud = _uart->get_baud_rate();
+    const uint32_t baud = (_uart != nullptr) ? _uart->get_baud_rate() : 0U;
     const char *mname = "S3";
     const MAV_SEVERITY sev = (_stashed_health_status == 3 || _stashed_health_status == 2)
         ? MAV_SEVERITY_WARNING
@@ -863,6 +915,13 @@ void AP_Proximity_RPLidarA2::parse_response_dense_capsule()
     memcpy(&curr, &_payload[0], sizeof(curr));
 
     if (!rplidar_dense_capsule_checksum_ok(&_payload[0])) {
+        if (slide_dense_on_checksum_fail()) {
+            // UDP：坏帧不产生距离，只滑 1 字节重新找同步。串口不进入这里。
+            _dense_have_prev = false;
+            _dense_last_sync_bit = 0;
+            _dense_slide_one = true;
+            return;
+        }
         _dense_have_prev = false;
         _dense_last_sync_bit = 0;
         _dense_consecutive_checksum_fails++;
@@ -878,6 +937,10 @@ void AP_Proximity_RPLidarA2::parse_response_dense_capsule()
         return;
     }
     _dense_consecutive_checksum_fails = 0;
+    if (count_valid_dense_capsule_as_activity()) {
+        // 空场景距离全 0 时，串口不会刷新计时；UDP 把合法胶囊当作链路仍活着。
+        _last_distance_received_ms = AP_HAL::millis();
+    }
 
     if (!_dense_have_prev) {
         _dense_prev = curr;
@@ -911,6 +974,8 @@ void AP_Proximity_RPLidarA2::parse_response_dense_capsule()
 
     int lastNodeSyncBit = _dense_last_sync_bit;
     const float angle_sign = (params.orientation == 1) ? -1.0f : 1.0f;
+    const bool push_each = database_push_every_dense_sample();
+    bool saw_sample = false;
 
     for (int pos = 0; pos < 40; ++pos) {
         const uint16_t dist_mm = prev.cabin_dist_mm[pos];
@@ -935,9 +1000,14 @@ void AP_Proximity_RPLidarA2::parse_response_dense_capsule()
 
         if (dist_mm > 0) {
             if (!ignore_reading(angle_deg, distance_m)) {
-                apply_proximity_sample(angle_deg, distance_m);
+                apply_proximity_sample(angle_deg, distance_m, push_each);
+                saw_sample = true;
             }
         }
+    }
+
+    if (!push_each && saw_sample && _last_distance_valid) {
+        database_push(_last_angle_deg, _last_distance_m);
     }
 
     _dense_last_sync_bit = lastNodeSyncBit;
